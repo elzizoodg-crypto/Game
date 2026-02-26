@@ -1,1 +1,262 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Super Elon Bros : Mars Mission</title>
+    <link rel="manifest" href="manifest.json">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <style>
+        * { box-sizing: border-box; touch-action: none; user-select: none; }
+        body, html { margin: 0; padding: 0; background: #000; overflow: hidden; height: 100%; width: 100%; font-family: 'Arial', sans-serif; }
+        canvas { display: block; width: 100%; height: 100%; object-fit: contain; }
+        #ui { position: absolute; top: 10px; left: 10px; color: white; font-size: 18px; font-weight: bold; text-shadow: 2px 2px #000; pointer-events: none; z-index: 10; }
+        #start-screen { position: absolute; inset: 0; background: rgba(0,0,0,0.9); z-index: 100; display: flex; flex-direction: column; align-items: center; justify-content: center; color: white; text-align: center; }
+        #status { position: absolute; top: 20%; left: 50%; transform: translateX(-50%); color: yellow; font-size: 30px; text-shadow: 2px 2px #000; pointer-events: none; z-index: 10; }
+        .ctrl-zone { position: absolute; bottom: 0; height: 100%; width: 50%; z-index: 20; }
+        #zone-jump { right: 0; }
+        .btn-v { position: absolute; bottom: 30px; width: 70px; height: 70px; border-radius: 50%; background: rgba(255,255,255,0.2); border: 2px solid rgba(255,255,255,0.4); display: flex; align-items: center; justify-content: center; color: white; font-size: 24px; pointer-events: none; }
+        #v-left { left: 20px; } #v-right { left: 100px; } #v-jump { right: 30px; width: 90px; height: 90px; background: rgba(0,255,0,0.2); }
+        .active { background: rgba(255,255,255,0.5) !important; transform: scale(0.9); }
+        button { padding: 15px 30px; font-size: 20px; background: #00acee; color: white; border: none; border-radius: 10px; cursor: pointer; }
+    </style>
+</head>
+<body>
 
+<div id="ui">
+    SCORE: <span id="score">0</span> | BEST: <span id="best">0</span> | VIES: <span id="lives">3</span>
+</div>
+<div id="status"></div>
+
+<div id="start-screen">
+    <h1 id="main-title" style="color:#00acee; font-size:45px">SUPER ELON BROS</h1>
+    <p id="sub-title">Objectif : Coloniser Mars</p>
+    <button id="start-btn">DÉCOLLAGE</button>
+</div>
+
+<div id="touch-layer">
+    <div class="ctrl-zone" id="zone-move"><div id="v-left" class="btn-v">◄</div><div id="v-right" class="btn-v">►</div></div>
+    <div class="ctrl-zone" id="zone-jump"><div id="v-jump" class="btn-v">JUMP</div></div>
+</div>
+
+<canvas id="game"></canvas>
+
+<script>
+/** --- CONFIGURATION & AUDIO --- **/
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+const themes = {
+    earth: { sky: '#87CEEB', ground: '#654321', plat: '#228B22', gravity: 0.6 },
+    mars: { sky: '#451804', ground: '#c1440e', plat: '#641e16', gravity: 0.3 }
+};
+
+let gameState = 'MENU', currentTheme = themes.earth;
+let score = 0, highScore = localStorage.getItem('elonBest') || 0, lives = 3, currentLevel = 1, cameraX = 0;
+let player, platforms, enemies, coins, particles, projectiles, layers, boss, currentRocket;
+let keys = { left: false, right: false, up: false };
+let cheats = { god: false, fly: false };
+
+function playSound(type) {
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.connect(g); g.connect(audioCtx.destination);
+    const now = audioCtx.currentTime;
+    if (type === 'jump') { osc.frequency.setValueAtTime(150, now); osc.frequency.exponentialRampToValueAtTime(600, now+0.1); g.gain.exponentialRampToValueAtTime(0.01, now+0.1); }
+    if (type === 'hit') { osc.type = 'sawtooth'; osc.frequency.setValueAtTime(100, now); g.gain.exponentialRampToValueAtTime(0.01, now+0.3); }
+    if (type === 'win') { osc.frequency.setValueAtTime(400, now); osc.frequency.exponentialRampToValueAtTime(800, now+0.2); g.gain.exponentialRampToValueAtTime(0.01, now+0.2); }
+    osc.start(); osc.stop(now + 0.3);
+}
+
+/** --- CLASSES --- **/
+class BackgroundLayer {
+    constructor(color, speed, y, h) { Object.assign(this, {color, speed, y, h}); }
+    draw() {
+        let x = -(cameraX * this.speed) % canvas.width;
+        ctx.fillStyle = this.color;
+        ctx.fillRect(x, this.y, canvas.width+2, this.h);
+        ctx.fillRect(x + canvas.width, this.y, canvas.width+2, this.h);
+    }
+}
+
+class Particle {
+    constructor(x, y, color) {
+        this.x = x; this.y = y; this.color = color;
+        this.vx = (Math.random()-0.5)*4; this.vy = (Math.random()-0.5)*4; this.life = 30;
+    }
+    update() { this.x += this.vx; this.y += this.vy; this.life--; }
+    draw() { ctx.fillStyle = this.color; ctx.globalAlpha = this.life/30; ctx.fillRect(this.x-cameraX, this.y, 4, 4); ctx.globalAlpha = 1; }
+}
+
+class Player {
+    constructor() { this.x = 100; this.y = 100; this.w = 30; this.h = 48; this.vx = 0; this.vy = 0; this.grounded = false; this.visible = true; }
+    update() {
+        if (!this.visible) return;
+        if (keys.left) this.vx = -6; else if (keys.right) this.vx = 6; else this.vx *= 0.8;
+        if (keys.up && (this.grounded || cheats.fly)) { this.vy = -14; this.grounded = false; playSound('jump'); spawnParticles(this.x, this.y+40, '#fff'); }
+        this.vy += currentTheme.gravity; this.x += this.vx; this.y += this.vy;
+        this.grounded = false;
+        platforms.forEach(p => {
+            if (rectIntersect(this.x, this.y, this.w, this.h, p.x, p.y, p.w, p.h)) {
+                if (this.vy > 0 && this.y + this.h < p.y + 20) { this.y = p.y - this.h; this.vy = 0; this.grounded = true; }
+            }
+        });
+        if (this.y > canvas.height) die();
+    }
+    draw() {
+        if (!this.visible) return;
+        ctx.fillStyle = '#1a1a1a'; ctx.fillRect(this.x-cameraX, this.y+15, 30, 33);
+        ctx.fillStyle = '#ffdbac'; ctx.fillRect(this.x-cameraX+2, this.y, 26, 18);
+    }
+}
+
+class ComplexEnemy {
+    constructor(x, y, range, type) { Object.assign(this, {x, y, range, type, startX: x, vx: 2, vy: 0, alive: true, w: 40, h: 40}); }
+    update() {
+        if (!this.alive) return;
+        if (this.type === 'patrol') { this.x += this.vx; if (this.x > this.startX + this.range || this.x < this.startX) this.vx *= -1; }
+        if (this.type === 'jumper') { this.vy += currentTheme.gravity; this.y += this.vy; if (this.y > 460) { this.y = 460; this.vy = -12; } }
+        if (rectIntersect(player.x, player.y, player.w, player.h, this.x, this.y, this.w, this.h)) {
+            if (player.vy > 0 && player.y + player.h < this.y + 20) { this.alive = false; player.vy = -10; score += 200; playSound('win'); } 
+            else if (!cheats.god) die();
+        }
+    }
+    draw() { if(this.alive) { ctx.fillStyle = this.type === 'jumper' ? '#f0f' : '#555'; ctx.fillRect(this.x-cameraX, this.y, this.w, this.h); } }
+}
+
+class Boss {
+    constructor(x, y) { Object.assign(this, {x, y, w: 100, h: 120, hp: 3, maxHp: 3, vx: 3, alive: true, invuln: 0, timer: 0}); }
+    update() {
+        if (!this.alive) return;
+        this.x += this.vx; if (this.x > 4500 || this.x < 3800) this.vx *= -1;
+        this.timer++; if (this.timer > 100) { projectiles.push(new Projectile(this.x+50, this.y+50)); this.timer = 0; }
+        if (this.invuln > 0) this.invuln--;
+        if (rectIntersect(player.x, player.y, player.w, player.h, this.x, this.y, this.w, this.h)) {
+            if (player.vy > 0 && player.y + player.h < this.y + 30 && this.invuln <= 0) {
+                this.hp--; this.invuln = 60; player.vy = -12; playSound('win');
+                if (this.hp <= 0) { this.alive = false; startEnding(); }
+            } else if (this.invuln <= 0 && !cheats.god) die();
+        }
+    }
+    draw() { if(this.alive) { ctx.fillStyle = (this.invuln % 10 > 5) ? '#fff' : '#222'; ctx.fillRect(this.x-cameraX, this.y, this.w, this.h); } }
+}
+
+class Projectile {
+    constructor(x, y) {
+        this.x = x; this.y = y; this.alive = true;
+        let angle = Math.atan2(player.y - y, player.x - x);
+        this.vx = Math.cos(angle) * 6; this.vy = Math.sin(angle) * 6;
+    }
+    update() { this.x += this.vx; this.y += this.vy; if (rectIntersect(player.x, player.y, player.w, player.h, this.x, this.y, 15, 15) && !cheats.god) die(); }
+    draw() { ctx.fillStyle = "white"; ctx.fillText("X", this.x-cameraX, this.y); }
+}
+
+class Rocket {
+    constructor(x, y) { Object.assign(this, {x, y, targetY: y, curY: -200, state: 'DOWN', vy: 2}); }
+    update() {
+        if (this.state === 'DOWN') { this.curY += this.vy; if (this.curY >= this.targetY) this.state = 'WAIT'; }
+        else if (this.state === 'UP') { this.vy -= 0.2; this.curY += this.vy; spawnParticles(this.x+30, this.curY+100, 'orange'); }
+    }
+    draw() { ctx.fillStyle = '#ccc'; ctx.fillRect(this.x-cameraX, this.curY, 60, 100); }
+}
+
+/** --- MOTEUR --- **/
+function rectIntersect(x1, y1, w1, h1, x2, y2, w2, h2) { return x2 < x1 + w1 && x2 + w2 > x1 && y2 < y1 + h1 && y2 + h2 > y1; }
+function spawnParticles(x, y, c) { for(let i=0; i<5; i++) particles.push(new Particle(x, y, c)); }
+
+function die() {
+    playSound('hit'); lives--; 
+    if(lives <= 0) {
+        if(score > highScore) localStorage.setItem('elonBest', score);
+        gameState = 'MENU';
+        document.getElementById('start-screen').style.display = 'flex';
+        document.getElementById('main-title').innerText = "GAME OVER";
+        return;
+    }
+    loadLevel(currentLevel);
+}
+
+function startEnding() {
+    gameState = 'ENDING';
+    currentRocket = new Rocket(player.x + 200, 380);
+    showStatus("MISSION MARS : ACTIVÉE");
+}
+
+function loadLevel(n) {
+    player = new Player(); particles = []; projectiles = []; boss = null; currentRocket = null;
+    currentTheme = (n === 1) ? themes.earth : themes.mars;
+    layers = [new BackgroundLayer(currentTheme.sky, 0.1, 0, canvas.height), new BackgroundLayer('rgba(255,255,255,0.1)', 0.3, 200, 100)];
+    if (n === 1) {
+        platforms = [new Platform(0, 500, 2000, 200), new Platform(2200, 400, 400, 20)];
+        enemies = [new ComplexEnemy(800, 460, 400, 'patrol'), new ComplexEnemy(1500, 460, 0, 'jumper')];
+        goal = 2500;
+    } else {
+        platforms = [new Platform(0, 500, 5000, 200)];
+        enemies = []; boss = new Boss(4200, 380); goal = 10000;
+    }
+}
+
+function update() {
+    if (gameState === 'PLAYING') {
+        player.update();
+        cameraX += (player.x - canvas.width/3 - cameraX) * 0.1;
+        enemies.forEach(e => e.update());
+        projectiles.forEach(p => p.update());
+        if(boss) boss.update();
+        if(player.x > goal) { currentLevel++; loadLevel(currentLevel); }
+    } else if (gameState === 'ENDING') {
+        currentRocket.update();
+        if (currentRocket.state === 'WAIT') { if (player.x < currentRocket.x + 10) player.x += 2; else { player.visible = false; setTimeout(() => currentRocket.state = 'UP', 1000); } }
+        if (currentRocket.curY < -500) { location.reload(); }
+    }
+    particles.forEach((p, i) => { p.update(); if(p.life <= 0) particles.splice(i, 1); });
+    document.getElementById('score').innerText = score;
+    document.getElementById('best').innerText = Math.max(score, highScore);
+    document.getElementById('lives').innerText = lives;
+}
+
+function draw() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    layers.forEach(l => l.draw());
+    platforms.forEach(p => { ctx.fillStyle = currentTheme.ground; ctx.fillRect(p.x-cameraX, p.y, p.w, p.h); ctx.fillStyle = currentTheme.plat; ctx.fillRect(p.x-cameraX, p.y, p.w, 10); });
+    enemies.forEach(e => e.draw());
+    projectiles.forEach(p => p.draw());
+    if(boss) boss.draw();
+    if(currentRocket) currentRocket.draw();
+    player.draw();
+    particles.forEach(p => p.draw());
+}
+
+function showStatus(t) { document.getElementById('status').innerText = t; setTimeout(()=>document.getElementById('status').innerText="", 3000); }
+
+class Platform { constructor(x, y, w, h) { Object.assign(this, {x, y, w, h}); } }
+
+/** --- INPUTS --- **/
+function handleTouch(e) {
+    e.preventDefault(); keys.left = keys.right = keys.up = false;
+    [...e.touches].forEach(t => {
+        if (t.clientX < window.innerWidth/4) keys.left = true;
+        else if (t.clientX < window.innerWidth/2) keys.right = true;
+        else keys.up = true;
+    });
+    document.getElementById('v-left').classList.toggle('active', keys.left);
+    document.getElementById('v-right').classList.toggle('active', keys.right);
+    document.getElementById('v-jump').classList.toggle('active', keys.up);
+}
+document.getElementById('start-btn').onclick = () => { gameState = 'PLAYING'; document.getElementById('start-screen').style.display = 'none'; playSound('jump'); };
+window.addEventListener('touchstart', handleTouch); window.addEventListener('touchmove', handleTouch); window.addEventListener('touchend', handleTouch);
+window.addEventListener('keydown', (e) => { 
+    if(e.key === 'g') { cheats.god = !cheats.god; showStatus("GOD MODE: " + cheats.god); }
+    if(e.key === 'f') { cheats.fly = !cheats.fly; showStatus("FLY MODE: " + cheats.fly); }
+});
+
+/** --- INIT --- **/
+window.addEventListener('resize', () => { canvas.width = window.innerWidth; canvas.height = window.innerHeight; });
+canvas.width = window.innerWidth; canvas.height = window.innerHeight;
+loadLevel(1);
+function loop() { update(); draw(); requestAnimationFrame(loop); }
+loop();
+</script>
+</body>
+</html>
